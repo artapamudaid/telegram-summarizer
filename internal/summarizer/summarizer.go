@@ -8,53 +8,68 @@ import (
 	"time"
 
 	"telegram-summarizer/internal/ai"
-	"telegram-summarizer/internal/config"
+	"telegram-summarizer/internal/db"
 	"telegram-summarizer/internal/storage"
 	"telegram-summarizer/internal/telegram"
 )
 
-// Summarizer orchestrates micro-summaries and daily final summaries.
+// Summarizer orchestrates micro-summaries and final reports across multiple bots, groups, threads, and AI providers.
 type Summarizer struct {
-	ai      *ai.Client
-	storage *storage.Storage
-	sender  *telegram.Sender
-	cfg     *config.Config
-	logger  *slog.Logger
+	db         *db.DB
+	aiPool     *ai.ClientPool
+	storage    *storage.Storage
+	senderPool *telegram.SenderPool
+	logger     *slog.Logger
 }
 
 // New creates a new Summarizer.
 func New(
-	aiClient *ai.Client,
+	database *db.DB,
+	aiPool *ai.ClientPool,
 	store *storage.Storage,
-	sender *telegram.Sender,
-	cfg *config.Config,
+	senderPool *telegram.SenderPool,
 	logger *slog.Logger,
 ) *Summarizer {
 	return &Summarizer{
-		ai:      aiClient,
-		storage: store,
-		sender:  sender,
-		cfg:     cfg,
-		logger:  logger,
+		db:         database,
+		aiPool:     aiPool,
+		storage:    store,
+		senderPool: senderPool,
+		logger:     logger,
 	}
 }
 
-// RunMicroSummary summarizes a batch of pending raw messages if enough have accumulated.
+func toProviderConfig(p db.AIProvider) ai.ProviderConfig {
+	return ai.ProviderConfig{
+		ID:             p.ID,
+		APIURL:         p.APIURL,
+		APIKey:         p.APIKey,
+		Model:          p.Model,
+		Timeout:        time.Duration(p.TimeoutSeconds) * time.Second,
+		RateLimitRPS:   p.RateLimitRPS,
+		RateLimitBurst: p.RateLimitBurst,
+	}
+}
+
+// RunMicroSummary summarizes pending raw messages for all active chat configs that reached their chunk threshold.
 func (s *Summarizer) RunMicroSummary(ctx context.Context) error {
-	for _, threadID := range s.cfg.ActiveThreadTargets() {
-		if err := s.runMicroSummaryForThread(ctx, threadID); err != nil {
-			return err
+	chats, err := s.db.ListActiveResolvedChats(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rc := range chats {
+		for _, threadID := range rc.Chat.ActiveThreadTargets() {
+			if err := s.runMicroBatch(ctx, rc, threadID, int64(rc.Chat.MicroChunkSize)); err != nil {
+				s.logger.Error("Micro-summary failed for chat",
+					"chat_config_id", rc.Chat.ID, "chat_id", rc.Chat.ChatID, "thread_id", threadID, "err", err)
+			}
 		}
 	}
 	return nil
 }
 
-func (s *Summarizer) runMicroSummaryForThread(ctx context.Context, threadID int64) error {
-	return s.runMicroBatch(ctx, threadID, s.cfg.MicroChunkSize)
-}
-
-func (s *Summarizer) runMicroBatch(ctx context.Context, threadID, minMessages int64) error {
-	count, err := s.storage.RawCount(ctx, s.cfg.TargetChatID, threadID)
+func (s *Summarizer) runMicroBatch(ctx context.Context, rc db.ResolvedChat, threadID, minMessages int64) error {
+	count, err := s.storage.RawCount(ctx, rc.Bot.ID, rc.Chat.ChatID, threadID)
 	if err != nil {
 		return err
 	}
@@ -62,13 +77,17 @@ func (s *Summarizer) runMicroBatch(ctx context.Context, threadID, minMessages in
 		return nil
 	}
 
-	s.logger.Info("Starting micro-summary", "thread_id", threadID, "pending_messages", count)
+	s.logger.Info("Starting micro-summary",
+		"chat_name", rc.Chat.Name, "chat_id", rc.Chat.ChatID, "thread_id", threadID, "pending_messages", count)
 
-	batchSize := s.cfg.MicroChunkSize
+	batchSize := int64(rc.Chat.MicroChunkSize)
+	if batchSize <= 0 {
+		batchSize = 30
+	}
 	if count < batchSize {
 		batchSize = count
 	}
-	msgs, err := s.storage.PeekAndClaimRaw(ctx, s.cfg.TargetChatID, threadID, batchSize)
+	msgs, err := s.storage.PeekAndClaimRaw(ctx, rc.Bot.ID, rc.Chat.ChatID, threadID, batchSize)
 	if err != nil || len(msgs) == 0 {
 		return err
 	}
@@ -89,66 +108,90 @@ func (s *Summarizer) runMicroBatch(ctx context.Context, threadID, minMessages in
 
 Tugas:
 1. Identifikasi TOPIK UTAMA dari percakapan ini.
-2. Buat ringkasan sangat padat (maksimal 3 kalimat) tentang apa yang dibahas/diskepuskan.
+2. Buat ringkasan sangat padat (maksimal 3 kalimat) tentang apa yang dibahas/disepakati.
 3. Output HANYA dalam format persis:
 TOPIK: [Nama Topik]
 RINGKASAN: [Teks ringkasan]`, sb.String())
 
-	summary, err := s.ai.Call(ctx, prompt)
+	aiClient := s.aiPool.Get(toProviderConfig(rc.AIProvider))
+	summary, err := aiClient.Call(ctx, prompt)
 	if err != nil {
-		s.logger.Error("Micro-summary AI call failed", "err", err)
+		return fmt.Errorf("ai call failed: %w", err)
+	}
+
+	if err := s.storage.PushMicroSummary(ctx, rc.Bot.ID, rc.Chat.ChatID, threadID, summary); err != nil {
 		return err
 	}
 
-	if err := s.storage.PushMicroSummary(ctx, s.cfg.TargetChatID, threadID, summary); err != nil {
-		return err
+	if err := s.storage.DeleteRawByID(ctx, rc.Bot.ID, rc.Chat.ChatID, threadID, ids); err != nil {
+		s.logger.Error("Failed to delete processed raw messages",
+			"chat_id", rc.Chat.ChatID, "thread_id", threadID, "err", err)
 	}
 
-	if err := s.storage.DeleteRawByID(ctx, s.cfg.TargetChatID, threadID, ids); err != nil {
-		s.logger.Error("Failed to delete processed raw messages", "thread_id", threadID, "err", err)
-	}
-
-	s.logger.Info("Micro-summary completed", "thread_id", threadID, "processed", len(msgs))
+	s.logger.Info("Micro-summary completed",
+		"chat_name", rc.Chat.Name, "chat_id", rc.Chat.ChatID, "thread_id", threadID, "processed", len(msgs))
 	return nil
 }
 
-// RunFinalSummary aggregates all micro-summaries into a daily report and sends it to Telegram.
+// RunFinalSummary aggregates micro-summaries for all active chat configs.
 func (s *Summarizer) RunFinalSummary(ctx context.Context) error {
-	for _, threadID := range s.cfg.ActiveThreadTargets() {
-		if err := s.runFinalSummaryForThread(ctx, threadID); err != nil {
+	chats, err := s.db.ListActiveResolvedChats(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rc := range chats {
+		if err := s.RunFinalSummaryForChat(ctx, rc); err != nil {
+			s.logger.Error("Final summary failed for chat",
+				"chat_config_id", rc.Chat.ID, "chat_id", rc.Chat.ChatID, "err", err)
+		}
+	}
+	return nil
+}
+
+// RunFinalSummaryForChat runs the final summary for all configured threads of a single chat config.
+func (s *Summarizer) RunFinalSummaryForChat(ctx context.Context, rc db.ResolvedChat) error {
+	for _, threadID := range rc.Chat.ActiveThreadTargets() {
+		if err := s.runFinalSummaryForThread(ctx, rc, threadID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Summarizer) runFinalSummaryForThread(ctx context.Context, threadID int64) error {
+func (s *Summarizer) runFinalSummaryForThread(ctx context.Context, rc db.ResolvedChat, threadID int64) error {
 	// Flush sisa pesan mentah (< MicroChunkSize) jika ada agar ikut terangkum.
 	for {
-		count, err := s.storage.RawCount(ctx, s.cfg.TargetChatID, threadID)
+		count, err := s.storage.RawCount(ctx, rc.Bot.ID, rc.Chat.ChatID, threadID)
 		if err != nil {
 			return err
 		}
 		if count == 0 {
 			break
 		}
-		if err := s.runMicroBatch(ctx, threadID, 1); err != nil {
+		if err := s.runMicroBatch(ctx, rc, threadID, 1); err != nil {
 			return err
 		}
 	}
 
-	micros, err := s.storage.GetAllMicroSummaries(ctx, s.cfg.TargetChatID, threadID)
+	micros, err := s.storage.GetAllMicroSummaries(ctx, rc.Bot.ID, rc.Chat.ChatID, threadID)
 	if err != nil {
 		return err
 	}
 
 	if len(micros) == 0 {
-		s.logger.Info("No new messages to summarize, skipping final summary", "thread_id", threadID)
+		s.logger.Info("No new messages to summarize, skipping final summary",
+			"chat_name", rc.Chat.Name, "chat_id", rc.Chat.ChatID, "thread_id", threadID)
 		return nil
 	}
 
+	loc := time.Local
+	if rc.Chat.Timezone != "" {
+		if parsedLoc, err := time.LoadLocation(rc.Chat.Timezone); err == nil {
+			loc = parsedLoc
+		}
+	}
+	today := time.Now().In(loc).Format("02 Jan 2006")
 	combined := strings.Join(micros, "\n---\n")
-	today := time.Now().Format("02 Jan 2006")
 
 	prompt := fmt.Sprintf(`Berikut kumpulan micro-summary dari diskusi grup hari ini:
 
@@ -173,17 +216,33 @@ Tugas:
 
 5. Gunakan emoji relevan. Maksimal 500 kata.`, combined, today)
 
-	report, err := s.ai.Call(ctx, prompt)
+	aiClient := s.aiPool.Get(toProviderConfig(rc.AIProvider))
+	report, err := aiClient.Call(ctx, prompt)
 	if err != nil {
 		return fmt.Errorf("final summary failed: %w", err)
 	}
 
-	if err := s.sender.Send(ctx, threadID, report); err != nil {
+	if err := s.senderPool.Send(ctx, rc.Bot.ID, rc.Bot.BotToken, rc.Chat.ChatID, threadID, report); err != nil {
 		return fmt.Errorf("send failed: %w", err)
 	}
 
-	if err := s.storage.ClearMicroSummaries(ctx, s.cfg.TargetChatID, threadID); err != nil {
-		s.logger.Error("Failed to clear micro summaries", "thread_id", threadID, "err", err)
+	if err := s.db.SaveSummaryReport(ctx, db.SummaryReport{
+		TenantID:     rc.Chat.TenantID,
+		ChatConfigID: rc.Chat.ID,
+		BotID:        rc.Bot.ID,
+		ChatID:       rc.Chat.ChatID,
+		ChatName:     rc.Chat.Name,
+		ThreadID:     threadID,
+		ReportText:   report,
+		MicroCount:   len(micros),
+	}); err != nil {
+		s.logger.Error("Failed to save summary report to postgres",
+			"chat_id", rc.Chat.ChatID, "thread_id", threadID, "err", err)
+	}
+
+	if err := s.storage.ClearMicroSummaries(ctx, rc.Bot.ID, rc.Chat.ChatID, threadID); err != nil {
+		s.logger.Error("Failed to clear micro summaries",
+			"chat_id", rc.Chat.ChatID, "thread_id", threadID, "err", err)
 	}
 
 	return nil

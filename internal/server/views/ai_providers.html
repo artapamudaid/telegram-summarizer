@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Provider - Telegram Summarizer SaaS</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div id="navbar" class="nav"></div>
+<div class="wrap">
+  <div id="msg" class="alert hidden"></div>
+  <div class="card">
+    <h1>AI Provider</h1>
+    <div class="muted" id="tenantBadge"></div>
+  </div>
+  <div class="card">
+    <h2>Tambah AI Provider (Bisa Lebih dari Satu)</h2>
+    <div class="row">
+      <div><label>Nama Provider</label><input id="aiName" placeholder="OpenAI Utama" /></div>
+      <div><label>Model</label><input id="aiModel" value="gpt-4o-mini" /></div>
+      <div><label>API URL</label><input id="aiUrl" value="https://api.openai.com/v1/chat/completions" /></div>
+      <div><label>API Key</label><input id="aiKey" type="password" placeholder="sk-..." /></div>
+    </div>
+    <button onclick="createAI()">Tambah AI Provider</button>
+    <div id="aiList" style="margin-top:14px;"></div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+<script>
+async function loadAI() {
+  const res = await api('/api/v1/ai-providers');
+  const items = res.data || [];
+  document.getElementById('aiList').innerHTML = items.map(p =>
+    `<div class="list-item"><div><strong>${p.name}</strong> <span class="pill">${p.model}</span><div class="muted">${p.api_url}</div></div><button class="danger" onclick="delAI('${p.id}')">Hapus</button></div>`
+  ).join('') || '<div class="muted">Belum ada AI provider.</div>';
+}
+
+async function createAI() {
+  try {
+    await api('/api/v1/ai-providers', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: document.getElementById('aiName').value.trim(),
+        model: document.getElementById('aiModel').value.trim(),
+        api_url: document.getElementById('aiUrl').value.trim(),
+        api_key: document.getElementById('aiKey').value.trim()
+      })
+    });
+    document.getElementById('aiName').value = '';
+    document.getElementById('aiKey').value = '';
+    showMsg('AI Provider ditambahkan');
+    loadAI();
+  } catch (e) { showMsg(e.message, true); }
+}
+
+async function delAI(id) {
+  try { await api('/api/v1/ai-providers/' + id, { method: 'DELETE' }); loadAI(); }
+  catch (e) { showMsg(e.message, true); }
+}
+
+requireAuth('/ai-providers').then(t => { if (t) loadAI(); });
+</script>
+</body>
+</html>

@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bot Telegram - Telegram Summarizer SaaS</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div id="navbar" class="nav"></div>
+<div class="wrap">
+  <div id="msg" class="alert hidden"></div>
+  <div class="card">
+    <h1>Bot Telegram</h1>
+    <div class="muted" id="tenantBadge"></div>
+  </div>
+  <div class="card">
+    <h2>Tambah Bot Telegram (Bisa Lebih dari Satu)</h2>
+    <div class="row">
+      <div><label>Nama Bot</label><input id="botName" placeholder="Bot Kantor" /></div>
+      <div><label>Bot Token</label><input id="botToken" type="password" placeholder="123456:ABC..." /></div>
+      <div><label>Webhook Secret (Opsional)</label><input id="botSecret" placeholder="secret-acak" /></div>
+    </div>
+    <button onclick="createBot()">Tambah Bot</button>
+    <div id="botList" style="margin-top:14px;"></div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+<script>
+async function loadBots() {
+  const res = await api('/api/v1/bots');
+  const items = res.data || [];
+  const origin = window.location.origin;
+  document.getElementById('botList').innerHTML = items.map(b =>
+    `<div class="list-item"><div><strong>${b.name}</strong><div class="muted">Webhook: <code>${origin}/webhook/${b.id}</code></div></div><button class="danger" onclick="delBot('${b.id}')">Hapus</button></div>`
+  ).join('') || '<div class="muted">Belum ada bot.</div>';
+}
+
+async function createBot() {
+  try {
+    const res = await api('/api/v1/bots', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: document.getElementById('botName').value.trim(),
+        bot_token: document.getElementById('botToken').value.trim(),
+        webhook_secret: document.getElementById('botSecret').value.trim()
+      })
+    });
+    document.getElementById('botName').value = '';
+    document.getElementById('botToken').value = '';
+    showMsg('Bot ditambahkan! Set webhook ke: ' + window.location.origin + res.webhook_url);
+    loadBots();
+  } catch (e) { showMsg(e.message, true); }
+}
+
+async function delBot(id) {
+  try { await api('/api/v1/bots/' + id, { method: 'DELETE' }); loadBots(); }
+  catch (e) { showMsg(e.message, true); }
+}
+
+requireAuth('/bots').then(t => { if (t) loadBots(); });
+</script>
+</body>
+</html>

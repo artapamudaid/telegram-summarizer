@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Grup &amp; Topic - Telegram Summarizer SaaS</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div id="navbar" class="nav"></div>
+<div class="wrap">
+  <div id="msg" class="alert hidden"></div>
+  <div class="card">
+    <h1>Kelola Grup &amp; Topic</h1>
+    <div class="muted" id="tenantBadge"></div>
+  </div>
+  <div class="card">
+    <h2>Daftarkan Grup &amp; Topic (Pilih Nama, Tanpa Input Angka)</h2>
+    <p class="muted">Masukkan bot ke grup Telegram Anda dan kirim 1 pesan (atau buat/buka topic), lalu klik <b>Muat Daftar Grup</b>.</p>
+    <div class="row">
+      <div><label>Pilih Bot</label><select id="chatBotSelect" onchange="loadDiscoveredChats()"></select></div>
+      <div><label>Pilih AI Provider</label><select id="chatAISelect"></select></div>
+      <div><label>Pilih Grup (Nama Grup)</label><select id="discoveredChatSelect" onchange="renderDiscoveredThreads()"></select></div>
+    </div>
+    <div style="margin-bottom:12px;">
+      <label>Pilih Topic / Thread (Kosongkan = rangkum seluruh grup)</label>
+      <div id="threadsContainer" class="threads-box"><span class="muted">Pilih grup terlebih dahulu</span></div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Tipe Jadwal</label>
+        <select id="schedType" onchange="toggleSched()">
+          <option value="cron">Harian (Cron)</option>
+          <option value="hours">Setiap N Jam</option>
+        </select>
+      </div>
+      <div id="cronBox"><label>Cron Harian (Asia/Jakarta)</label><input id="chatCron" value="59 23 * * *" /></div>
+      <div id="hoursBox" class="hidden"><label>Setiap Berapa Jam</label><input id="chatHours" type="number" min="1" value="4" /></div>
+      <div><label>Minimal Pesan Micro-Summary</label><input id="chatChunk" type="number" min="1" value="30" /></div>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button onclick="createChat()">Simpan Grup</button>
+      <button class="secondary" onclick="loadDiscoveredChats()">Muat Daftar Grup</button>
+    </div>
+    <div id="chatList" style="margin-top:14px;"></div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+<script>
+let discoveredCache = [];
+
+function toggleSched() {
+  const v = document.getElementById('schedType').value;
+  document.getElementById('cronBox').classList.toggle('hidden', v !== 'cron');
+  document.getElementById('hoursBox').classList.toggle('hidden', v !== 'hours');
+}
+
+async function loadSelects() {
+  const [aiRes, botRes] = await Promise.all([api('/api/v1/ai-providers'), api('/api/v1/bots')]);
+  document.getElementById('chatAISelect').innerHTML = (aiRes.data || []).map(p => `<option value="${p.id}">${p.name} (${p.model})</option>`).join('') || '<option value="">Belum ada AI</option>';
+  const bots = botRes.data || [];
+  document.getElementById('chatBotSelect').innerHTML = bots.map(b => `<option value="${b.id}">${b.name}</option>`).join('') || '<option value="">Belum ada Bot</option>';
+  if (bots.length > 0) await loadDiscoveredChats();
+}
+
+async function loadDiscoveredChats() {
+  const botId = document.getElementById('chatBotSelect').value;
+  if (!botId) return;
+  try {
+    const res = await api('/api/v1/bots/' + botId + '/discovered-chats');
+    discoveredCache = res.data || [];
+    document.getElementById('discoveredChatSelect').innerHTML =
+      discoveredCache.map(c => `<option value="${c.chat_id}">${c.chat_title}</option>`).join('') || '<option value="">Belum ada grup terdeteksi</option>';
+    renderDiscoveredThreads();
+  } catch (e) { showMsg(e.message, true); }
+}
+
+function renderDiscoveredThreads() {
+  const chatId = Number(document.getElementById('discoveredChatSelect').value);
+  const chat = discoveredCache.find(c => c.chat_id === chatId);
+  const box = document.getElementById('threadsContainer');
+  if (!chat || !chat.threads || chat.threads.length === 0) {
+    box.innerHTML = '<span class="muted">Belum ada topic terdeteksi (atau grup bukan forum). Akan meringkas seluruh grup.</span>';
+    return;
+  }
+  box.innerHTML = chat.threads.map(t => `<label><input type="checkbox" class="thread-cb" value="${t.thread_id}"> ${t.thread_name}</label>`).join('');
+}
+
+async function createChat() {
+  const chatId = Number(document.getElementById('discoveredChatSelect').value);
+  if (!chatId) return showMsg('Pilih grup terlebih dahulu', true);
+  const chat = discoveredCache.find(c => c.chat_id === chatId);
+  const threadIds = Array.from(document.querySelectorAll('.thread-cb:checked')).map(el => Number(el.value));
+  const schedType = document.getElementById('schedType').value;
+  const payload = {
+    name: chat ? chat.chat_title : '',
+    bot_id: document.getElementById('chatBotSelect').value,
+    ai_provider_id: document.getElementById('chatAISelect').value,
+    chat_id: chatId,
+    thread_ids: threadIds,
+    micro_chunk_size: Number(document.getElementById('chatChunk').value) || 30
+  };
+  if (schedType === 'cron') payload.final_summary_cron = document.getElementById('chatCron').value.trim();
+  else payload.final_summary_every_hours = Number(document.getElementById('chatHours').value) || 4;
+
+  try {
+    await api('/api/v1/chats', { method: 'POST', body: JSON.stringify(payload) });
+    showMsg('Grup berhasil disimpan!');
+    loadChats();
+  } catch (e) { showMsg(e.message, true); }
+}
+
+async function loadChats() {
+  const res = await api('/api/v1/chats');
+  const items = res.data || [];
+  document.getElementById('chatList').innerHTML = items.map(c => {
+    const sched = c.final_summary_every_hours ? `Tiap ${c.final_summary_every_hours} jam` : `Cron: ${c.final_summary_cron}`;
+    const th = (c.thread_ids && c.thread_ids.length) ? `${c.thread_ids.length} topic dipilih` : 'Semua pesan grup';
+    return `<div class="list-item"><div><strong>${c.name}</strong> <span class="pill">${th}</span> <span class="pill">${sched}</span></div><button class="danger" onclick="delChat('${c.id}')">Hapus</button></div>`;
+  }).join('') || '<div class="muted">Belum ada grup terdaftar.</div>';
+}
+
+async function delChat(id) {
+  try { await api('/api/v1/chats/' + id, { method: 'DELETE' }); loadChats(); }
+  catch (e) { showMsg(e.message, true); }
+}
+
+requireAuth('/chats').then(t => { if (t) { loadSelects(); loadChats(); } });
+</script>
+</body>
+</html>

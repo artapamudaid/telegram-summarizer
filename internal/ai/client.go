@@ -14,9 +14,18 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
-
-	"telegram-summarizer/internal/config"
 )
+
+// ProviderConfig holds per-provider AI endpoint and rate limit settings.
+type ProviderConfig struct {
+	ID             string
+	APIURL         string
+	APIKey         string
+	Model          string
+	Timeout        time.Duration
+	RateLimitRPS   float64
+	RateLimitBurst int
+}
 
 type Message struct {
 	Role    string `json:"role"`
@@ -44,7 +53,7 @@ type Response struct {
 // exponential backoff retries, and a circuit breaker.
 type Client struct {
 	httpClient  *http.Client
-	cfg         *config.Config
+	provider    ProviderConfig
 	rateLimiter *rate.Limiter
 	logger      *slog.Logger
 
@@ -55,14 +64,59 @@ type Client struct {
 	cbHalfOpenAt  time.Time
 }
 
-// NewClient constructs a new AI Client.
-func NewClient(cfg *config.Config, logger *slog.Logger) *Client {
+// NewClient constructs a new AI Client for a specific provider.
+func NewClient(p ProviderConfig, logger *slog.Logger) *Client {
+	if p.Timeout <= 0 {
+		p.Timeout = 60 * time.Second
+	}
+	if p.RateLimitRPS <= 0 {
+		p.RateLimitRPS = 2
+	}
+	if p.RateLimitBurst <= 0 {
+		p.RateLimitBurst = 5
+	}
 	return &Client{
-		httpClient:  &http.Client{Timeout: cfg.AITimeout},
-		cfg:         cfg,
-		rateLimiter: rate.NewLimiter(rate.Limit(cfg.RateLimitRPS), cfg.RateLimitBurst),
+		httpClient:  &http.Client{Timeout: p.Timeout},
+		provider:    p,
+		rateLimiter: rate.NewLimiter(rate.Limit(p.RateLimitRPS), p.RateLimitBurst),
 		logger:      logger,
 	}
+}
+
+// ClientPool caches AI clients per provider configuration so each AI key/provider
+// keeps its own rate limiter and circuit breaker.
+type ClientPool struct {
+	mu      sync.RWMutex
+	clients map[string]*Client
+	logger  *slog.Logger
+}
+
+// NewClientPool creates a new ClientPool.
+func NewClientPool(logger *slog.Logger) *ClientPool {
+	return &ClientPool{
+		clients: make(map[string]*Client),
+		logger:  logger,
+	}
+}
+
+// Get returns a cached Client for the given ProviderConfig, creating one if needed.
+func (pool *ClientPool) Get(p ProviderConfig) *Client {
+	cacheKey := fmt.Sprintf("%s|%s|%s|%s|%v|%.2f|%d", p.ID, p.APIURL, p.APIKey, p.Model, p.Timeout, p.RateLimitRPS, p.RateLimitBurst)
+	pool.mu.RLock()
+	if c, ok := pool.clients[cacheKey]; ok {
+		pool.mu.RUnlock()
+		return c
+	}
+	pool.mu.RUnlock()
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if c, ok := pool.clients[cacheKey]; ok {
+		return c
+	}
+	c := NewClient(p, pool.logger)
+	pool.clients[cacheKey] = c
+	return c
 }
 
 // Call sends a prompt to the AI API with retry (exponential backoff + jitter) and circuit breaker.
@@ -76,7 +130,7 @@ func (c *Client) Call(ctx context.Context, prompt string) (string, error) {
 	}
 
 	payload := Request{
-		Model:    c.cfg.AIModel,
+		Model:    c.provider.Model,
 		Messages: []Message{{Role: "user", Content: prompt}},
 	}
 	body, err := json.Marshal(payload)
@@ -98,12 +152,12 @@ func (c *Client) Call(ctx context.Context, prompt string) (string, error) {
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.AIURL, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.provider.APIURL, bytes.NewReader(body))
 		if err != nil {
 			return "", fmt.Errorf("create request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+c.cfg.AIKey)
+		req.Header.Set("Authorization", "Bearer "+c.provider.APIKey)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {

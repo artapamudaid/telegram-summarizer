@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Riwayat Rekap - Telegram Summarizer SaaS</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div id="navbar" class="nav"></div>
+<div class="wrap">
+  <div id="msg" class="alert hidden"></div>
+  <div class="card">
+    <h1>Riwayat Hasil Rekap AI</h1>
+    <div class="muted" id="tenantBadge"></div>
+  </div>
+  <div class="card">
+    <div class="row">
+      <div>
+        <label>Filter Grup</label>
+        <select id="reportChatFilter" onchange="loadReports()"><option value="">Semua Grup</option></select>
+      </div>
+      <div style="display:flex;align-items:flex-end;">
+        <button class="secondary" onclick="loadReports()">Refresh Rekap</button>
+      </div>
+    </div>
+    <div id="reportList" style="margin-top:12px;"></div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+<script>
+async function loadChatFilter() {
+  const res = await api('/api/v1/chats');
+  const items = res.data || [];
+  document.getElementById('reportChatFilter').innerHTML =
+    '<option value="">Semua Grup</option>' + items.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+}
+
+async function loadReports() {
+  try {
+    const chatConfigId = document.getElementById('reportChatFilter').value;
+    const qs = chatConfigId ? ('?chat_config_id=' + encodeURIComponent(chatConfigId)) : '';
+    const res = await api('/api/v1/reports' + qs);
+    const items = res.data || [];
+    document.getElementById('reportList').innerHTML = items.map(r => {
+      const topic = r.thread_name ? `<span class="pill">${r.thread_name}</span>` : '';
+      const dt = new Date(r.created_at).toLocaleString('id-ID');
+      return `<div style="padding:12px 0;border-bottom:1px solid #e5e7eb;">
+        <div style="margin-bottom:6px;"><strong>${r.chat_name}</strong> ${topic} <span class="muted">${dt}</span></div>
+        <pre class="report-body">${r.report_text.replace(/</g,'&lt;')}</pre>
+      </div>`;
+    }).join('') || '<div class="muted">Belum ada riwayat rekap.</div>';
+  } catch (e) { showMsg(e.message, true); }
+}
+
+requireAuth('/reports').then(t => { if (t) { loadChatFilter(); loadReports(); } });
+</script>
+</body>
+</html>

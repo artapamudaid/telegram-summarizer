@@ -6,13 +6,13 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api"
-
 	"telegram-summarizer/internal/ai"
 	"telegram-summarizer/internal/config"
+	"telegram-summarizer/internal/db"
 	"telegram-summarizer/internal/metrics"
 	"telegram-summarizer/internal/server"
 	"telegram-summarizer/internal/storage"
@@ -35,43 +35,45 @@ func main() {
 	logger := newLogger(cfg.LogLevel)
 	slog.SetDefault(logger)
 
-	logger.Info("Starting telegram-summarizer",
-		"chat_id", cfg.TargetChatID,
+	logger.Info("Starting telegram-summarizer (multi-bot/multi-group/multi-ai)",
 		"timezone", cfg.Timezone,
-		"final_summary_cron", cfg.FinalSummaryCron,
 		"cleanup_cron", cfg.CleanupCron,
-		"model", cfg.AIModel,
 		"retention_days", cfg.DataRetentionDays)
-
-	store, err := storage.NewStorage(cfg, logger)
-	if err != nil {
-		logger.Error("Failed to init storage", "err", err)
-		os.Exit(1)
-	}
-	defer store.Close()
-
-	bot, err := tgbotapi.NewBotAPI(cfg.TelegramToken)
-	if err != nil {
-		logger.Error("Failed to init telegram bot", "err", err)
-		os.Exit(1)
-	}
-	logger.Info("Telegram bot authenticated", "username", bot.Self.UserName)
-
-	aiClient := ai.NewClient(cfg, logger)
-	sender := telegram.NewSender(bot, cfg.TargetChatID, logger)
-	sum := summarizer.New(aiClient, store, sender, cfg, logger)
-	m := &metrics.Metrics{}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	workers := worker.NewManager(cfg, sum, store, m, logger)
+	database, err := db.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		logger.Error("Failed to connect to PostgreSQL", "err", err)
+		os.Exit(1)
+	}
+	defer database.Close()
+
+	if err := database.EnsureSchema(ctx); err != nil {
+		logger.Error("Failed to ensure PostgreSQL schema", "err", err)
+		os.Exit(1)
+	}
+
+	store, err := storage.NewStorage(cfg, logger)
+	if err != nil {
+		logger.Error("Failed to init Redis storage", "err", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+
+	aiPool := ai.NewClientPool(logger)
+	senderPool := telegram.NewSenderPool(logger)
+	sum := summarizer.New(database, aiPool, store, senderPool, logger)
+	m := &metrics.Metrics{}
+
+	workers := worker.NewManager(cfg, database, sum, store, m, logger)
 	if err := workers.Start(ctx); err != nil {
 		logger.Error("Failed to start workers", "err", err)
 		os.Exit(1)
 	}
 
-	srv := server.New(cfg, store, sum, m, logger)
+	srv := server.New(cfg, database, store, sum, workers, m, logger)
 	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.Start(); err != nil {
@@ -86,39 +88,33 @@ func main() {
 	case sig := <-sigCh:
 		logger.Info("Shutdown signal received", "signal", sig)
 	case err := <-errCh:
-		logger.Error("Server error", "err", err)
+		logger.Error("HTTP server error", "err", err)
 	}
 
-	logger.Info("Initiating graceful shutdown...")
 	cancel()
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Error("Fiber shutdown error", "err", err)
-	}
 
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("HTTP server shutdown error", "err", err)
+	}
 	workers.Stop()
 
-	logger.Info("Shutdown complete",
-		"messages_received", m.MessagesReceived.Load(),
-		"micro_summaries", m.MicroSummaries.Load(),
-		"final_summaries", m.FinalSummaries.Load(),
-		"ai_calls_failed", m.AICallsFailed.Load(),
-	)
+	logger.Info("Shutdown complete")
 }
 
 func newLogger(level string) *slog.Logger {
-	var logLevel slog.Level
-	switch level {
+	var lvl slog.Level
+	switch strings.ToLower(level) {
 	case "debug":
-		logLevel = slog.LevelDebug
+		lvl = slog.LevelDebug
 	case "warn":
-		logLevel = slog.LevelWarn
+		lvl = slog.LevelWarn
 	case "error":
-		logLevel = slog.LevelError
+		lvl = slog.LevelError
 	default:
-		logLevel = slog.LevelInfo
+		lvl = slog.LevelInfo
 	}
-	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: lvl}))
 }

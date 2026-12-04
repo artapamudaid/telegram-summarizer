@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Masuk - Telegram Summarizer SaaS</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div class="nav">
+  <div class="nav-inner">
+    <span class="brand">Telegram Summarizer SaaS</span>
+    <span class="muted" style="color:#9ca3af;">Multi-Tenant RLS &bull; Multi-Bot &bull; Multi-Group &bull; Multi-AI</span>
+  </div>
+</div>
+<div class="wrap">
+  <div id="msg" class="alert hidden"></div>
+  <div class="card">
+    <h1>Masuk atau Daftar Akun Tenant</h1>
+    <p class="muted">Setiap akun terisolasi aman dengan PostgreSQL Row-Level Security (RLS).</p>
+    <div class="row">
+      <div>
+        <label>Sudah punya API Key?</label>
+        <input id="loginKey" placeholder="ts_xxxx..." />
+        <button style="margin-top:8px" onclick="loginWithKey()">Masuk ke Dashboard</button>
+      </div>
+      <div>
+        <label>Daftar Baru (Nama / Organisasi)</label>
+        <input id="regName" placeholder="Komunitas / Kantor" />
+        <label style="margin-top:8px">Email</label>
+        <input id="regEmail" type="email" placeholder="email@domain.com" />
+        <button style="margin-top:8px" class="secondary" onclick="registerTenant()">Daftar &amp; Buat API Key</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+<script>
+if (localStorage.getItem(storeKey)) {
+  api('/api/v1/me').then(() => { window.location.href = '/chats'; }).catch(() => localStorage.removeItem(storeKey));
+}
+
+async function loginWithKey() {
+  const k = document.getElementById('loginKey').value.trim();
+  if (!k) return showMsg('Masukkan API Key', true);
+  localStorage.setItem(storeKey, k);
+  try {
+    await api('/api/v1/me');
+    window.location.href = '/chats';
+  } catch (e) {
+    localStorage.removeItem(storeKey);
+    showMsg('API Key tidak valid: ' + e.message, true);
+  }
+}
+
+async function registerTenant() {
+  try {
+    const name = document.getElementById('regName').value.trim();
+    const email = document.getElementById('regEmail').value.trim();
+    const res = await api('/api/v1/register', { method: 'POST', body: JSON.stringify({ name, email }) });
+    localStorage.setItem(storeKey, res.api_key);
+    alert('Akun berhasil dibuat! Simpan API Key Anda:\n\n' + res.api_key);
+    window.location.href = '/ai-providers';
+  } catch (e) { showMsg(e.message, true); }
+}
+</script>
+</body>
+</html>

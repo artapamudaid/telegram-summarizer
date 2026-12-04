@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/robfig/cron/v3"
 )
 
 // Config holds all application configuration loaded from environment variables.
@@ -14,6 +16,7 @@ type Config struct {
 	TelegramToken      string
 	WebhookSecret      string
 	TargetChatID       int64
+	TargetThreadIDs    []int64
 	RedisURL           string
 	RedisPassword      string
 	AIURL              string
@@ -28,6 +31,10 @@ type Config struct {
 	RateLimitBurst     int
 	LogLevel           string
 	DataRetentionDays  int
+	Timezone           string
+	Location           *time.Location
+	FinalSummaryCron   string
+	CleanupCron        string
 }
 
 // Load reads and validates configuration from environment variables.
@@ -43,6 +50,9 @@ func Load() (*Config, error) {
 		HTTPPort:          getEnv("HTTP_PORT", ":8080"),
 		LogLevel:          getEnv("LOG_LEVEL", "info"),
 		DataRetentionDays: getEnvInt("DATA_RETENTION_DAYS", 7),
+		Timezone:          getEnv("TZ", "Asia/Jakarta"),
+		FinalSummaryCron:  getEnv("FINAL_SUMMARY_CRON", "59 23 * * *"),
+		CleanupCron:       getEnv("CLEANUP_CRON", "30 0 * * *"),
 	}
 
 	chatIDStr := getEnv("TARGET_CHAT_ID", "")
@@ -51,6 +61,14 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("TARGET_CHAT_ID invalid: %v", err)
 	}
 	cfg.TargetChatID = chatID
+
+	if threadIDsRaw := strings.TrimSpace(getEnv("TARGET_THREAD_IDS", getEnv("TARGET_THREAD_ID", ""))); threadIDsRaw != "" {
+		ids, err := parseThreadIDs(threadIDsRaw)
+		if err != nil {
+			return nil, err
+		}
+		cfg.TargetThreadIDs = ids
+	}
 
 	cfg.HTTPPort = normalizePort(cfg.HTTPPort)
 	cfg.AITimeout = getEnvDuration("AI_TIMEOUT", 60*time.Second)
@@ -67,7 +85,63 @@ func Load() (*Config, error) {
 		return nil, errors.New("AI_API_KEY wajib diisi")
 	}
 
+	loc, err := time.LoadLocation(cfg.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("TZ invalid (%q): %w", cfg.Timezone, err)
+	}
+	cfg.Location = loc
+
+	if _, err := cron.ParseStandard(cfg.FinalSummaryCron); err != nil {
+		return nil, fmt.Errorf("FINAL_SUMMARY_CRON invalid (%q): %w", cfg.FinalSummaryCron, err)
+	}
+	if _, err := cron.ParseStandard(cfg.CleanupCron); err != nil {
+		return nil, fmt.Errorf("CLEANUP_CRON invalid (%q): %w", cfg.CleanupCron, err)
+	}
+
 	return cfg, nil
+}
+
+// HasTargetThread reports whether threadID is in the configured TargetThreadIDs.
+func (c *Config) HasTargetThread(threadID int64) bool {
+	for _, id := range c.TargetThreadIDs {
+		if id == threadID {
+			return true
+		}
+	}
+	return false
+}
+
+// ActiveThreadTargets returns TargetThreadIDs when configured, or []int64{0} for whole-chat mode.
+func (c *Config) ActiveThreadTargets() []int64 {
+	if len(c.TargetThreadIDs) == 0 {
+		return []int64{0}
+	}
+	return c.TargetThreadIDs
+}
+
+func parseThreadIDs(raw string) ([]int64, error) {
+	parts := strings.Split(raw, ",")
+	seen := make(map[int64]struct{}, len(parts))
+	ids := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("TARGET_THREAD_IDS invalid (%q): %v", trimmed, err)
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("TARGET_THREAD_IDS invalid: empty")
+	}
+	return ids, nil
 }
 
 func normalizePort(port string) string {

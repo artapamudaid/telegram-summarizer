@@ -28,11 +28,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	if cfg.Location != nil {
+		time.Local = cfg.Location
+	}
+
 	logger := newLogger(cfg.LogLevel)
 	slog.SetDefault(logger)
 
 	logger.Info("Starting telegram-summarizer",
 		"chat_id", cfg.TargetChatID,
+		"timezone", cfg.Timezone,
+		"final_summary_cron", cfg.FinalSummaryCron,
+		"cleanup_cron", cfg.CleanupCron,
 		"model", cfg.AIModel,
 		"retention_days", cfg.DataRetentionDays)
 

@@ -58,6 +58,18 @@ func (s *Server) handleTriggerFinal(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{"status": "triggered"})
 }
 
+func extractMessageThreadID(body []byte) int64 {
+	var raw struct {
+		Message *struct {
+			MessageThreadID int64 `json:"message_thread_id"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil || raw.Message == nil {
+		return 0
+	}
+	return raw.Message.MessageThreadID
+}
+
 func (s *Server) handleWebhook(c *fiber.Ctx) error {
 	sig := c.Get("X-Telegram-Bot-Api-Secret-Token")
 	if s.cfg.WebhookSecret != "" && !ValidateTelegramWebhook(c.Body(), s.cfg.WebhookSecret, sig) {
@@ -72,6 +84,14 @@ func (s *Server) handleWebhook(c *fiber.Ctx) error {
 
 	if update.Message == nil || (!update.Message.Chat.IsGroup() && !update.Message.Chat.IsSuperGroup()) {
 		return c.SendStatus(fiber.StatusOK)
+	}
+
+	var threadID int64
+	if len(s.cfg.TargetThreadIDs) > 0 {
+		threadID = extractMessageThreadID(c.Body())
+		if update.Message.Chat.ID != s.cfg.TargetChatID || !s.cfg.HasTargetThread(threadID) {
+			return c.SendStatus(fiber.StatusOK)
+		}
 	}
 
 	text := update.Message.Text
@@ -95,7 +115,7 @@ func (s *Server) handleWebhook(c *fiber.Ctx) error {
 	wctx, cancel := context.WithTimeout(c.Context(), 2*time.Second)
 	defer cancel()
 
-	isNew, err := s.storage.PushRawMessage(wctx, update.Message.Chat.ID, update.UpdateID, formatted)
+	isNew, err := s.storage.PushRawMessage(wctx, update.Message.Chat.ID, threadID, update.UpdateID, formatted)
 	if err != nil {
 		s.logger.Error("Failed to push raw message", "err", err)
 		return c.SendStatus(fiber.StatusInternalServerError)

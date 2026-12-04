@@ -5,8 +5,9 @@ Bot dan service HTTP berbasis Go (Fiber) yang mengumpulkan pesan grup Telegram k
 ## Fitur Utama
 
 - **Webhook Telegram (`/webhook`)** dengan deduplikasi `update_id` di Redis dan validasi HMAC-SHA256 opsional (`X-Telegram-Bot-Api-Secret-Token`).
+- **Dukungan Multi-Thread / Forum Topic (`TARGET_THREAD_IDS`)** untuk memfilter dan merangkum topic tertentu secara terpisah, lalu mengirim hasil ringkasan kembali ke masing-masing thread asalnya.
 - **Micro-Summary Worker** berjalan periodik sesuai `MICRO_CHECK_INTERVAL` ketika jumlah pesan mentah mencapai `MICRO_CHUNK_SIZE`.
-- **Daily Final Summary & Cleanup (Cron)** mengirimkan rekap harian pada pukul `23:59` dan membersihkan data stream lama pada pukul `00:30` sesuai `DATA_RETENTION_DAYS`.
+- **Daily Final Summary & Cleanup (Cron)** mengirimkan rekap harian sesuai `FINAL_SUMMARY_CRON` (default `59 23 * * *`) dan membersihkan data stream lama sesuai `CLEANUP_CRON` (default `30 0 * * *`) dan `DATA_RETENTION_DAYS`, menggunakan timezone `TZ` (default `Asia/Jakarta`).
 - **Resilient AI Client** dengan rate limiter (`RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`), retry (exponential backoff + jitter), dan circuit breaker.
 - **Health Check & Metrics (`/health`)** untuk memantau koneksi Redis dan counter metrik runtime.
 
@@ -48,6 +49,7 @@ Isi minimal variabel wajib di `.env`:
 | :--- | :---: | :--- | :--- |
 | `TELEGRAM_BOT_TOKEN` | Ya | - | Token bot dari `@BotFather` |
 | `TARGET_CHAT_ID` | Ya | - | ID grup/supergroup target (contoh: `-1001234567890`) |
+| `TARGET_THREAD_IDS` | Tidak | `""` | Daftar `message_thread_id` (Forum Topic) dipisah koma (contoh: `42,99,105`). Kosongkan untuk meringkas seluruh grup |
 | `AI_API_KEY` | Ya | - | API key untuk endpoint AI |
 | `AI_API_URL` | Tidak | `https://api.openai.com/v1/chat/completions` | Endpoint Chat Completions |
 | `AI_MODEL` | Tidak | `gpt-4o-mini` | Nama model AI |
@@ -62,6 +64,9 @@ Isi minimal variabel wajib di `.env`:
 | `RATE_LIMIT_RPS` | Tidak | `2` | Rate limit request AI per detik |
 | `RATE_LIMIT_BURST` | Tidak | `5` | Kapasitas burst rate limiter AI |
 | `DATA_RETENTION_DAYS` | Tidak | `7` | Umur maksimal data stream di Redis (hari) |
+| `TZ` | Tidak | `Asia/Jakarta` | Timezone aplikasi & cron (contoh: `Asia/Jakarta`, `Asia/Makassar`, `UTC`) |
+| `FINAL_SUMMARY_CRON` | Tidak | `59 23 * * *` | Jadwal cron rekap harian (5-field cron, default pukul 23:59) |
+| `CLEANUP_CRON` | Tidak | `30 0 * * *` | Jadwal cron hapus data lama (5-field cron, default pukul 00:30) |
 | `LOG_LEVEL` | Tidak | `info` | Level log JSON (`debug`, `info`, `warn`, `error`) |
 
 ### 2. Menjalankan dengan Docker Compose (Direkomendasikan)
@@ -159,6 +164,7 @@ make up
 - **Solusi:**
   - Pastikan bot sudah ditambahkan ke grup/supergroup dan **Group Privacy** di `@BotFather` dimatikan (`/setprivacy` -> `Disable`) atau bot dijadikan admin agar bisa membaca semua pesan.
   - Pastikan `TARGET_CHAT_ID` sesuai dengan ID grup target (untuk supergroup diawali `-100`).
+  - Jika mengisi `TARGET_THREAD_IDS`, pastikan `message_thread_id` sesuai dengan topic target (dapat dilihat dari link pesan di topic, mis. `https://t.me/c/1234567890/42/100` berarti thread ID `42`).
   - Cek log untuk melihat apakah ada error parsing atau push Redis: `docker compose logs -f app`.
 
 ### 5. AI call gagal / Circuit Breaker terbuka

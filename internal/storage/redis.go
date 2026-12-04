@@ -35,11 +35,17 @@ func NewStorage(cfg *config.Config, logger *slog.Logger) (*Storage, error) {
 	return &Storage{rdb: rdb, logger: logger}, nil
 }
 
-func (s *Storage) rawStreamKey(chatID int64) string {
+func (s *Storage) rawStreamKey(chatID, threadID int64) string {
+	if threadID > 0 {
+		return fmt.Sprintf("chat:%d:thread:%d:raw", chatID, threadID)
+	}
 	return fmt.Sprintf("chat:%d:raw", chatID)
 }
 
-func (s *Storage) microStreamKey(chatID int64) string {
+func (s *Storage) microStreamKey(chatID, threadID int64) string {
+	if threadID > 0 {
+		return fmt.Sprintf("chat:%d:thread:%d:micro", chatID, threadID)
+	}
 	return fmt.Sprintf("chat:%d:micro", chatID)
 }
 
@@ -54,7 +60,7 @@ func (s *Storage) Ping(ctx context.Context) error {
 
 // PushRawMessage appends a deduplicated message to the raw stream.
 // Returns true if the message was new (not a duplicate).
-func (s *Storage) PushRawMessage(ctx context.Context, chatID int64, updateID int, formattedMsg string) (bool, error) {
+func (s *Storage) PushRawMessage(ctx context.Context, chatID, threadID int64, updateID int, formattedMsg string) (bool, error) {
 	dedup := s.dedupKey(chatID, updateID)
 	added, err := s.rdb.SetNX(ctx, dedup, "1", 24*time.Hour).Result()
 	if err != nil {
@@ -65,7 +71,7 @@ func (s *Storage) PushRawMessage(ctx context.Context, chatID int64, updateID int
 	}
 
 	_, err = s.rdb.XAdd(ctx, &redis.XAddArgs{
-		Stream: s.rawStreamKey(chatID),
+		Stream: s.rawStreamKey(chatID, threadID),
 		MaxLen: 1000,
 		Approx: true,
 		Values: map[string]interface{}{
@@ -77,8 +83,8 @@ func (s *Storage) PushRawMessage(ctx context.Context, chatID int64, updateID int
 }
 
 // PeekAndClaimRaw reads up to maxCount raw messages from the stream without deleting them.
-func (s *Storage) PeekAndClaimRaw(ctx context.Context, chatID int64, maxCount int64) ([]redis.XMessage, error) {
-	key := s.rawStreamKey(chatID)
+func (s *Storage) PeekAndClaimRaw(ctx context.Context, chatID, threadID int64, maxCount int64) ([]redis.XMessage, error) {
+	key := s.rawStreamKey(chatID, threadID)
 	streams, err := s.rdb.XRead(ctx, &redis.XReadArgs{
 		Streams: []string{key, "0"},
 		Count:   maxCount,
@@ -94,17 +100,17 @@ func (s *Storage) PeekAndClaimRaw(ctx context.Context, chatID int64, maxCount in
 }
 
 // DeleteRawByID removes processed raw messages by their stream IDs.
-func (s *Storage) DeleteRawByID(ctx context.Context, chatID int64, ids []string) error {
+func (s *Storage) DeleteRawByID(ctx context.Context, chatID, threadID int64, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	return s.rdb.XDel(ctx, s.rawStreamKey(chatID), ids...).Err()
+	return s.rdb.XDel(ctx, s.rawStreamKey(chatID, threadID), ids...).Err()
 }
 
 // PushMicroSummary appends a micro-summary to the micro stream.
-func (s *Storage) PushMicroSummary(ctx context.Context, chatID int64, summary string) error {
+func (s *Storage) PushMicroSummary(ctx context.Context, chatID, threadID int64, summary string) error {
 	_, err := s.rdb.XAdd(ctx, &redis.XAddArgs{
-		Stream: s.microStreamKey(chatID),
+		Stream: s.microStreamKey(chatID, threadID),
 		MaxLen: 500,
 		Approx: true,
 		Values: map[string]interface{}{
@@ -115,9 +121,9 @@ func (s *Storage) PushMicroSummary(ctx context.Context, chatID int64, summary st
 	return err
 }
 
-// GetAllMicroSummaries returns all stored micro-summaries for a chat.
-func (s *Storage) GetAllMicroSummaries(ctx context.Context, chatID int64) ([]string, error) {
-	msgs, err := s.rdb.XRange(ctx, s.microStreamKey(chatID), "-", "+").Result()
+// GetAllMicroSummaries returns all stored micro-summaries for a chat/thread.
+func (s *Storage) GetAllMicroSummaries(ctx context.Context, chatID, threadID int64) ([]string, error) {
+	msgs, err := s.rdb.XRange(ctx, s.microStreamKey(chatID, threadID), "-", "+").Result()
 	if err != nil {
 		return nil, err
 	}
@@ -131,17 +137,17 @@ func (s *Storage) GetAllMicroSummaries(ctx context.Context, chatID int64) ([]str
 }
 
 // ClearMicroSummaries deletes all micro-summaries after a final report is sent.
-func (s *Storage) ClearMicroSummaries(ctx context.Context, chatID int64) error {
-	return s.rdb.Del(ctx, s.microStreamKey(chatID)).Err()
+func (s *Storage) ClearMicroSummaries(ctx context.Context, chatID, threadID int64) error {
+	return s.rdb.Del(ctx, s.microStreamKey(chatID, threadID)).Err()
 }
 
 // TrimOldData removes stream entries older than retentionDays.
-func (s *Storage) TrimOldData(ctx context.Context, chatID int64, retentionDays int) error {
+func (s *Storage) TrimOldData(ctx context.Context, chatID, threadID int64, retentionDays int) error {
 	cutoff := time.Now().AddDate(0, 0, -retentionDays).UnixMilli()
 	cutoffID := fmt.Sprintf("%d-0", cutoff)
 
-	rawKey := s.rawStreamKey(chatID)
-	microKey := s.microStreamKey(chatID)
+	rawKey := s.rawStreamKey(chatID, threadID)
+	microKey := s.microStreamKey(chatID, threadID)
 
 	if err := s.rdb.XTrimMinID(ctx, rawKey, cutoffID).Err(); err != nil {
 		return fmt.Errorf("trim raw: %w", err)
@@ -156,9 +162,9 @@ func (s *Storage) TrimOldData(ctx context.Context, chatID int64, retentionDays i
 	return nil
 }
 
-// RawCount returns the number of pending raw messages for a chat.
-func (s *Storage) RawCount(ctx context.Context, chatID int64) (int64, error) {
-	return s.rdb.XLen(ctx, s.rawStreamKey(chatID)).Result()
+// RawCount returns the number of pending raw messages for a chat/thread.
+func (s *Storage) RawCount(ctx context.Context, chatID, threadID int64) (int64, error) {
+	return s.rdb.XLen(ctx, s.rawStreamKey(chatID, threadID)).Result()
 }
 
 // Close closes the underlying Redis client.

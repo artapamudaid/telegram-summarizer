@@ -34,13 +34,17 @@ func NewManager(
 	m *metrics.Metrics,
 	logger *slog.Logger,
 ) *Manager {
+	loc := cfg.Location
+	if loc == nil {
+		loc = time.Local
+	}
 	return &Manager{
 		cfg:        cfg,
 		summarizer: sum,
 		storage:    store,
 		metrics:    m,
 		logger:     logger,
-		cronJob:    cron.New(cron.WithLogger(cron.DefaultLogger)),
+		cronJob:    cron.New(cron.WithLocation(loc), cron.WithLogger(cron.DefaultLogger)),
 	}
 }
 
@@ -51,8 +55,8 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.wg.Add(1)
 	go m.runMicroSummaryLoop(ctx, sem)
 
-	// Final daily summary at 23:59
-	if _, err := m.cronJob.AddFunc("59 23 * * *", func() {
+	// Final daily summary schedule from env
+	if _, err := m.cronJob.AddFunc(m.cfg.FinalSummaryCron, func() {
 		m.logger.Info("Cron: Starting final daily summary")
 		cronCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
@@ -66,13 +70,15 @@ func (m *Manager) Start(ctx context.Context) error {
 		return err
 	}
 
-	// Auto-delete data older than retention days at 00:30
-	if _, err := m.cronJob.AddFunc("30 0 * * *", func() {
+	// Auto-delete data older than retention days schedule from env
+	if _, err := m.cronJob.AddFunc(m.cfg.CleanupCron, func() {
 		m.logger.Info("Cron: Running auto-delete cleanup")
 		cronCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := m.storage.TrimOldData(cronCtx, m.cfg.TargetChatID, m.cfg.DataRetentionDays); err != nil {
-			m.logger.Error("Auto-delete failed", "err", err)
+		for _, threadID := range m.cfg.ActiveThreadTargets() {
+			if err := m.storage.TrimOldData(cronCtx, m.cfg.TargetChatID, threadID, m.cfg.DataRetentionDays); err != nil {
+				m.logger.Error("Auto-delete failed", "thread_id", threadID, "err", err)
+			}
 		}
 	}); err != nil {
 		return err

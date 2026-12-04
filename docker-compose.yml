@@ -24,6 +24,7 @@ services:
       - .env
     environment:
       REDIS_URL: redis:6379
+      TZ: ${TZ:-Asia/Jakarta}
     ports:
       - "${HTTP_PORT:-8080}:${HTTP_PORT:-8080}"
     depends_on:

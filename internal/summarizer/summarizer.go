@@ -41,7 +41,16 @@ func New(
 
 // RunMicroSummary summarizes a batch of pending raw messages if enough have accumulated.
 func (s *Summarizer) RunMicroSummary(ctx context.Context) error {
-	count, err := s.storage.RawCount(ctx, s.cfg.TargetChatID)
+	for _, threadID := range s.cfg.ActiveThreadTargets() {
+		if err := s.runMicroSummaryForThread(ctx, threadID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Summarizer) runMicroSummaryForThread(ctx context.Context, threadID int64) error {
+	count, err := s.storage.RawCount(ctx, s.cfg.TargetChatID, threadID)
 	if err != nil {
 		return err
 	}
@@ -49,9 +58,9 @@ func (s *Summarizer) RunMicroSummary(ctx context.Context) error {
 		return nil
 	}
 
-	s.logger.Info("Starting micro-summary", "pending_messages", count)
+	s.logger.Info("Starting micro-summary", "thread_id", threadID, "pending_messages", count)
 
-	msgs, err := s.storage.PeekAndClaimRaw(ctx, s.cfg.TargetChatID, s.cfg.MicroChunkSize)
+	msgs, err := s.storage.PeekAndClaimRaw(ctx, s.cfg.TargetChatID, threadID, s.cfg.MicroChunkSize)
 	if err != nil || len(msgs) == 0 {
 		return err
 	}
@@ -83,27 +92,36 @@ RINGKASAN: [Teks ringkasan]`, sb.String())
 		return err
 	}
 
-	if err := s.storage.PushMicroSummary(ctx, s.cfg.TargetChatID, summary); err != nil {
+	if err := s.storage.PushMicroSummary(ctx, s.cfg.TargetChatID, threadID, summary); err != nil {
 		return err
 	}
 
-	if err := s.storage.DeleteRawByID(ctx, s.cfg.TargetChatID, ids); err != nil {
-		s.logger.Error("Failed to delete processed raw messages", "err", err)
+	if err := s.storage.DeleteRawByID(ctx, s.cfg.TargetChatID, threadID, ids); err != nil {
+		s.logger.Error("Failed to delete processed raw messages", "thread_id", threadID, "err", err)
 	}
 
-	s.logger.Info("Micro-summary completed", "processed", len(msgs))
+	s.logger.Info("Micro-summary completed", "thread_id", threadID, "processed", len(msgs))
 	return nil
 }
 
 // RunFinalSummary aggregates all micro-summaries into a daily report and sends it to Telegram.
 func (s *Summarizer) RunFinalSummary(ctx context.Context) error {
-	micros, err := s.storage.GetAllMicroSummaries(ctx, s.cfg.TargetChatID)
+	for _, threadID := range s.cfg.ActiveThreadTargets() {
+		if err := s.runFinalSummaryForThread(ctx, threadID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Summarizer) runFinalSummaryForThread(ctx context.Context, threadID int64) error {
+	micros, err := s.storage.GetAllMicroSummaries(ctx, s.cfg.TargetChatID, threadID)
 	if err != nil {
 		return err
 	}
 
 	if len(micros) == 0 {
-		return s.sender.Send(ctx, "🤖 Grup sangat sepi hari ini, tidak ada diskusi yang berarti.")
+		return s.sender.Send(ctx, threadID, "🤖 Grup sangat sepi hari ini, tidak ada diskusi yang berarti.")
 	}
 
 	combined := strings.Join(micros, "\n---\n")
@@ -137,12 +155,12 @@ Tugas:
 		return fmt.Errorf("final summary failed: %w", err)
 	}
 
-	if err := s.sender.Send(ctx, report); err != nil {
+	if err := s.sender.Send(ctx, threadID, report); err != nil {
 		return fmt.Errorf("send failed: %w", err)
 	}
 
-	if err := s.storage.ClearMicroSummaries(ctx, s.cfg.TargetChatID); err != nil {
-		s.logger.Error("Failed to clear micro summaries", "err", err)
+	if err := s.storage.ClearMicroSummaries(ctx, s.cfg.TargetChatID, threadID); err != nil {
+		s.logger.Error("Failed to clear micro summaries", "thread_id", threadID, "err", err)
 	}
 
 	return nil

@@ -7,7 +7,7 @@ Bot dan service HTTP berbasis Go (Fiber) yang mengumpulkan pesan grup Telegram k
 - **Webhook Telegram (`/webhook`)** dengan deduplikasi `update_id` di Redis dan validasi HMAC-SHA256 opsional (`X-Telegram-Bot-Api-Secret-Token`).
 - **Dukungan Multi-Thread / Forum Topic (`TARGET_THREAD_IDS`)** untuk memfilter dan merangkum topic tertentu secara terpisah, lalu mengirim hasil ringkasan kembali ke masing-masing thread asalnya.
 - **Micro-Summary Worker** berjalan periodik sesuai `MICRO_CHECK_INTERVAL` ketika jumlah pesan mentah mencapai `MICRO_CHUNK_SIZE`.
-- **Daily Final Summary & Cleanup (Cron)** mengirimkan rekap harian sesuai `FINAL_SUMMARY_CRON` (default `59 23 * * *`) dan membersihkan data stream lama sesuai `CLEANUP_CRON` (default `30 0 * * *`) dan `DATA_RETENTION_DAYS`, menggunakan timezone `TZ` (default `Asia/Jakarta`).
+- **Daily / Periodic Summary & Cleanup** mengirimkan rekap otomatis sesuai `FINAL_SUMMARY_CRON` (default `59 23 * * *`) atau interval per jam `FINAL_SUMMARY_EVERY_HOURS` (hanya jika ada pesan baru/perubahan pesan), serta membersihkan data stream lama sesuai `CLEANUP_CRON` (default `30 0 * * *`) dan `DATA_RETENTION_DAYS`, menggunakan timezone `TZ` (default `Asia/Jakarta`).
 - **Resilient AI Client** dengan rate limiter (`RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`), retry (exponential backoff + jitter), dan circuit breaker.
 - **Health Check & Metrics (`/health`)** untuk memantau koneksi Redis dan counter metrik runtime.
 
@@ -65,7 +65,8 @@ Isi minimal variabel wajib di `.env`:
 | `RATE_LIMIT_BURST` | Tidak | `5` | Kapasitas burst rate limiter AI |
 | `DATA_RETENTION_DAYS` | Tidak | `7` | Umur maksimal data stream di Redis (hari) |
 | `TZ` | Tidak | `Asia/Jakarta` | Timezone aplikasi & cron (contoh: `Asia/Jakarta`, `Asia/Makassar`, `UTC`) |
-| `FINAL_SUMMARY_CRON` | Tidak | `59 23 * * *` | Jadwal cron rekap harian (5-field cron, default pukul 23:59) |
+| `FINAL_SUMMARY_CRON` | Tidak | `59 23 * * *` | Jadwal cron rekap harian (5-field cron). **Tidak boleh** diisi bersamaan dengan `FINAL_SUMMARY_EVERY_HOURS` |
+| `FINAL_SUMMARY_EVERY_HOURS` | Tidak | - | Jalankan rekap setiap N jam (contoh: `4`). **Tidak boleh** diisi bersamaan dengan `FINAL_SUMMARY_CRON` |
 | `CLEANUP_CRON` | Tidak | `30 0 * * *` | Jadwal cron hapus data lama (5-field cron, default pukul 00:30) |
 | `LOG_LEVEL` | Tidak | `info` | Level log JSON (`debug`, `info`, `warn`, `error`) |
 

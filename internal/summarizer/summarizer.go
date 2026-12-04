@@ -50,17 +50,25 @@ func (s *Summarizer) RunMicroSummary(ctx context.Context) error {
 }
 
 func (s *Summarizer) runMicroSummaryForThread(ctx context.Context, threadID int64) error {
+	return s.runMicroBatch(ctx, threadID, s.cfg.MicroChunkSize)
+}
+
+func (s *Summarizer) runMicroBatch(ctx context.Context, threadID, minMessages int64) error {
 	count, err := s.storage.RawCount(ctx, s.cfg.TargetChatID, threadID)
 	if err != nil {
 		return err
 	}
-	if count < s.cfg.MicroChunkSize {
+	if count < minMessages {
 		return nil
 	}
 
 	s.logger.Info("Starting micro-summary", "thread_id", threadID, "pending_messages", count)
 
-	msgs, err := s.storage.PeekAndClaimRaw(ctx, s.cfg.TargetChatID, threadID, s.cfg.MicroChunkSize)
+	batchSize := s.cfg.MicroChunkSize
+	if count < batchSize {
+		batchSize = count
+	}
+	msgs, err := s.storage.PeekAndClaimRaw(ctx, s.cfg.TargetChatID, threadID, batchSize)
 	if err != nil || len(msgs) == 0 {
 		return err
 	}
@@ -115,13 +123,28 @@ func (s *Summarizer) RunFinalSummary(ctx context.Context) error {
 }
 
 func (s *Summarizer) runFinalSummaryForThread(ctx context.Context, threadID int64) error {
+	// Flush sisa pesan mentah (< MicroChunkSize) jika ada agar ikut terangkum.
+	for {
+		count, err := s.storage.RawCount(ctx, s.cfg.TargetChatID, threadID)
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			break
+		}
+		if err := s.runMicroBatch(ctx, threadID, 1); err != nil {
+			return err
+		}
+	}
+
 	micros, err := s.storage.GetAllMicroSummaries(ctx, s.cfg.TargetChatID, threadID)
 	if err != nil {
 		return err
 	}
 
 	if len(micros) == 0 {
-		return s.sender.Send(ctx, threadID, "🤖 Grup sangat sepi hari ini, tidak ada diskusi yang berarti.")
+		s.logger.Info("No new messages to summarize, skipping final summary", "thread_id", threadID)
+		return nil
 	}
 
 	combined := strings.Join(micros, "\n---\n")

@@ -36,6 +36,9 @@ func TestLoadSuccessAndDefaults(t *testing.T) {
 	if cfg.FinalSummaryCron != "59 23 * * *" {
 		t.Errorf("expected default FinalSummaryCron '59 23 * * *', got %q", cfg.FinalSummaryCron)
 	}
+	if cfg.FinalSummaryEveryHours != 0 {
+		t.Errorf("expected default FinalSummaryEveryHours 0, got %d", cfg.FinalSummaryEveryHours)
+	}
 	if cfg.CleanupCron != "30 0 * * *" {
 		t.Errorf("expected default CleanupCron '30 0 * * *', got %q", cfg.CleanupCron)
 	}
@@ -91,6 +94,28 @@ func TestLoadValidationErrors(t *testing.T) {
 		t.Fatal("expected error for invalid FINAL_SUMMARY_CRON")
 	}
 
+	t.Setenv("FINAL_SUMMARY_CRON", "0 21 * * *")
+	t.Setenv("FINAL_SUMMARY_EVERY_HOURS", "4")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when both FINAL_SUMMARY_CRON and FINAL_SUMMARY_EVERY_HOURS are set")
+	}
+
+	t.Setenv("FINAL_SUMMARY_CRON", "")
+	t.Setenv("FINAL_SUMMARY_EVERY_HOURS", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for FINAL_SUMMARY_EVERY_HOURS <= 0")
+	}
+
+	t.Setenv("FINAL_SUMMARY_EVERY_HOURS", "4")
+	cfg2, err := Load()
+	if err != nil {
+		t.Fatalf("expected valid FINAL_SUMMARY_EVERY_HOURS to pass, got %v", err)
+	}
+	if cfg2.FinalSummaryEveryHours != 4 || cfg2.FinalSummaryCron != "" {
+		t.Errorf("unexpected interval config: hours=%d cron=%q", cfg2.FinalSummaryEveryHours, cfg2.FinalSummaryCron)
+	}
+
+	t.Setenv("FINAL_SUMMARY_EVERY_HOURS", "")
 	t.Setenv("FINAL_SUMMARY_CRON", "0 21 * * *")
 	t.Setenv("CLEANUP_CRON", "not-a-cron")
 	if _, err := Load(); err == nil {

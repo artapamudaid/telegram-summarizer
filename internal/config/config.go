@@ -31,10 +31,11 @@ type Config struct {
 	RateLimitBurst     int
 	LogLevel           string
 	DataRetentionDays  int
-	Timezone           string
-	Location           *time.Location
-	FinalSummaryCron   string
-	CleanupCron        string
+	Timezone               string
+	Location               *time.Location
+	FinalSummaryCron       string
+	FinalSummaryEveryHours int
+	CleanupCron            string
 }
 
 // Load reads and validates configuration from environment variables.
@@ -51,7 +52,6 @@ func Load() (*Config, error) {
 		LogLevel:          getEnv("LOG_LEVEL", "info"),
 		DataRetentionDays: getEnvInt("DATA_RETENTION_DAYS", 7),
 		Timezone:          getEnv("TZ", "Asia/Jakarta"),
-		FinalSummaryCron:  getEnv("FINAL_SUMMARY_CRON", "59 23 * * *"),
 		CleanupCron:       getEnv("CLEANUP_CRON", "30 0 * * *"),
 	}
 
@@ -91,9 +91,28 @@ func Load() (*Config, error) {
 	}
 	cfg.Location = loc
 
-	if _, err := cron.ParseStandard(cfg.FinalSummaryCron); err != nil {
-		return nil, fmt.Errorf("FINAL_SUMMARY_CRON invalid (%q): %w", cfg.FinalSummaryCron, err)
+	cronStr := strings.TrimSpace(os.Getenv("FINAL_SUMMARY_CRON"))
+	everyHoursStr := strings.TrimSpace(os.Getenv("FINAL_SUMMARY_EVERY_HOURS"))
+	if cronStr != "" && everyHoursStr != "" {
+		return nil, errors.New("FINAL_SUMMARY_CRON dan FINAL_SUMMARY_EVERY_HOURS tidak boleh diisi bersamaan")
 	}
+
+	if everyHoursStr != "" {
+		hours, err := strconv.Atoi(everyHoursStr)
+		if err != nil || hours <= 0 {
+			return nil, fmt.Errorf("FINAL_SUMMARY_EVERY_HOURS invalid (%q): harus angka > 0", everyHoursStr)
+		}
+		cfg.FinalSummaryEveryHours = hours
+	} else {
+		if cronStr == "" {
+			cronStr = "59 23 * * *"
+		}
+		if _, err := cron.ParseStandard(cronStr); err != nil {
+			return nil, fmt.Errorf("FINAL_SUMMARY_CRON invalid (%q): %w", cronStr, err)
+		}
+		cfg.FinalSummaryCron = cronStr
+	}
+
 	if _, err := cron.ParseStandard(cfg.CleanupCron); err != nil {
 		return nil, fmt.Errorf("CLEANUP_CRON invalid (%q): %w", cfg.CleanupCron, err)
 	}

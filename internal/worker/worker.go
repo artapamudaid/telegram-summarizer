@@ -55,19 +55,16 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.wg.Add(1)
 	go m.runMicroSummaryLoop(ctx, sem)
 
-	// Final daily summary schedule from env
-	if _, err := m.cronJob.AddFunc(m.cfg.FinalSummaryCron, func() {
-		m.logger.Info("Cron: Starting final daily summary")
-		cronCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		if err := m.summarizer.RunFinalSummary(cronCtx); err != nil {
-			m.logger.Error("Final summary failed", "err", err)
-			m.metrics.AICallsFailed.Add(1)
-		} else {
-			m.metrics.FinalSummaries.Add(1)
+	if m.cfg.FinalSummaryEveryHours > 0 {
+		m.wg.Add(1)
+		go m.runFinalSummaryLoop(ctx)
+	} else {
+		// Final daily summary schedule from env
+		if _, err := m.cronJob.AddFunc(m.cfg.FinalSummaryCron, func() {
+			m.executeFinalSummary()
+		}); err != nil {
+			return err
 		}
-	}); err != nil {
-		return err
 	}
 
 	// Auto-delete data older than retention days schedule from env
@@ -116,6 +113,35 @@ func (m *Manager) runMicroSummaryLoop(ctx context.Context, sem chan struct{}) {
 					m.metrics.MicroSummaries.Add(1)
 				}
 			}()
+		}
+	}
+}
+
+func (m *Manager) executeFinalSummary() {
+	m.logger.Info("Starting final summary")
+	cronCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := m.summarizer.RunFinalSummary(cronCtx); err != nil {
+		m.logger.Error("Final summary failed", "err", err)
+		m.metrics.AICallsFailed.Add(1)
+	} else {
+		m.metrics.FinalSummaries.Add(1)
+	}
+}
+
+func (m *Manager) runFinalSummaryLoop(ctx context.Context) {
+	defer m.wg.Done()
+	interval := time.Duration(m.cfg.FinalSummaryEveryHours) * time.Hour
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			m.logger.Info("Final summary interval worker shutting down")
+			return
+		case <-ticker.C:
+			m.executeFinalSummary()
 		}
 	}
 }
